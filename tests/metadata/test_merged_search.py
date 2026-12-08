@@ -200,3 +200,39 @@ def test_failing_and_unavailable_providers_leave_the_others_answering(providers)
 
     assert _ids(result) == ["b-1"]
     assert result.has_more is True
+
+
+def test_catalogue_notes_in_authors_and_titles_do_not_block_a_merge(providers):
+    providers(
+        _FakeProvider("alpha", [_book("alpha", "a-1", "Emma")]),
+        _FakeProvider(
+            "beta",
+            [
+                _book(
+                    "beta", "b-1", "Emma / 3rd printing", authors=("Jane Austen (pseud. of nobody",)
+                )
+            ],
+        ),
+    )
+
+    assert len(_search().books) == 1
+
+
+def test_a_one_letter_typo_still_finds_the_author(providers):
+    providers(
+        _FakeProvider("alpha", [_book("alpha", "a-off", "Regency Dress", authors=("Jane Smith",))]),
+        _FakeProvider("beta", [_book("beta", "b-1", "Emma")]),
+    )
+
+    assert _ids(_search("jane austin")) == ["b-1", "a-off"]
+
+
+def test_a_title_or_author_match_outranks_a_series_only_match(providers):
+    providers(
+        _FakeProvider(
+            "alpha", [_book("alpha", "a-series", "Lady Susan", series_name="Emma and Friends")]
+        ),
+        _FakeProvider("beta", [_book("beta", "b-title", "Emma")]),
+    )
+
+    assert _ids(_search("emma")) == ["b-title", "a-series"]

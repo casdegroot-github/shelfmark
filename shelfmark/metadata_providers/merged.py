@@ -8,6 +8,7 @@ provider, so details, covers and requests work as they do for that provider.
 
 from __future__ import annotations
 
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import cached_property
@@ -42,6 +43,8 @@ logger = setup_logger(__name__)
 # it. 60 is the constant from the RRF paper and Elasticsearch's default; it is large
 # enough that a book several providers agree on outranks one only a single provider found.
 _RRF_K = 60
+
+_BRACKETED = re.compile(r"[(\[][^)\]]*(?:[)\]]|$)")
 
 # Fields a merged result takes from another provider when its own provider left them empty.
 _FILLED_FIELDS = (
@@ -171,7 +174,7 @@ def _merge_results(
     query_tokens = set(significant_tokens(query))
     # sorted() is stable, so equal keys keep round-robin order: rank, then priority.
     ranked = sorted(
-        kept, key=lambda entry: (not _matches_query(entry[0], query, query_tokens), -entry[1])
+        kept, key=lambda entry: (*_query_match(entry[0], query, query_tokens), -entry[1])
     )
     return [book for book, _ in ranked]
 
@@ -187,19 +190,45 @@ def _round_robin(
                 yield priority, rank, results[rank - 1]
 
 
-def _matches_query(book: BookMetadata, query: str, query_tokens: set[str]) -> bool:
-    """Whether every word of the query is in the book's title, authors or series, or the
-    query is one of its ISBNs.
+def _query_match(book: BookMetadata, query: str, query_tokens: set[str]) -> tuple[int, int]:
+    """Sort key: query words missing from title, subtitle and authors, then also from the series.
 
-    A provider-independent check: each provider ranks by its own notion of relevance,
-    and some fill a page with loosely related works.
+    A provider-independent check: each provider ranks by its own notion of relevance, and
+    some fill a page with loosely related works. A query that is one of the book's ISBNs
+    misses nothing.
     """
-    if not query_tokens:
-        return False
     if isbn_variants(query) & _isbns(book):
+        return 0, 0
+    core = set(significant_tokens(" ".join([book.title, book.subtitle or "", *book.authors])))
+    with_series = core | set(significant_tokens(book.series_name))
+    return (
+        sum(not _token_found(token, core) for token in query_tokens),
+        sum(not _token_found(token, with_series) for token in query_tokens),
+    )
+
+
+def _token_found(token: str, words: set[str]) -> bool:
+    """Whether ``token`` is among ``words``, allowing one typo in a word of five letters or more.
+
+    Shorter words have too many one-letter neighbours to guess which was meant.
+    """
+    if token in words:
         return True
-    text = " ".join([book.title, book.subtitle or "", *book.authors, book.series_name or ""])
-    return query_tokens <= set(significant_tokens(text))
+    return len(token) >= 5 and any(
+        abs(len(word) - len(token)) <= 1 and _one_edit_apart(token, word) for word in words
+    )
+
+
+def _one_edit_apart(left: str, right: str) -> bool:
+    """One letter substituted, inserted or deleted."""
+    if len(left) > len(right):
+        left, right = right, left
+    i = 0
+    while i < len(left) and left[i] == right[i]:
+        i += 1
+    if len(left) == len(right):
+        return left[i + 1 :] == right[i + 1 :]
+    return left[i:] == right[i + 1 :]
 
 
 def _shown_before(book: BookMetadata, shown: list[BookMetadata]) -> bool:
@@ -240,9 +269,10 @@ def _isbns(book: BookMetadata) -> frozenset[str]:
 def _title_tokens(book: BookMetadata) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """The main title's words, and the words of the title with its subtitle.
 
-    Providers put a subtitle either after a colon in the title or in its own field.
+    Providers put a subtitle either after a colon in the title or in its own field. Library
+    catalogues add " / " and the edition or the people responsible, which is not title.
     """
-    main, _, after_colon = book.title.partition(":")
+    main, _, after_colon = book.title.split(" / ", 1)[0].partition(":")
     subtitle = after_colon or book.subtitle or ""
     return tuple(significant_tokens(main)), tuple(significant_tokens(f"{main} {subtitle}"))
 
@@ -263,7 +293,9 @@ def _same_title(left: BookMetadata, right: BookMetadata) -> bool:
 def _author_keys(book: BookMetadata) -> set[tuple[str, str]]:
     """(surname, first initial) per author; the initial is "" when only a surname is given."""
     keys = set()
-    for author in book.authors:
+    for listed in book.authors:
+        # Catalogues add notes in brackets: "(pseud.)", "(Editor)", the real name.
+        author = _BRACKETED.sub(" ", listed)
         surname = author_surname(author)
         if not surname:
             continue
