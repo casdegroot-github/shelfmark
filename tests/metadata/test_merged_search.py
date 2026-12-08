@@ -8,14 +8,16 @@ from shelfmark.metadata_providers import (
 )
 from shelfmark.metadata_providers.merged import MergedProvider
 
+_DISPLAY_NAMES = {"alpha": "Alpha", "beta": "Beta", "gamma": "Gamma"}
+
 
 class _FakeProvider(MetadataProvider):
     requires_auth = False
 
-    def __init__(self, name, display_name, books=(), *, available=True, fails=False):
+    def __init__(self, name, *pages, available=True, fails=False):
         self.name = name
-        self.display_name = display_name
-        self.books = list(books)
+        self.display_name = _DISPLAY_NAMES[name]
+        self.pages = [list(page) for page in pages]
         self.available = available
         self.fails = fails
 
@@ -25,10 +27,12 @@ class _FakeProvider(MetadataProvider):
     def search(self, options):
         if self.fails:
             raise RuntimeError("provider down")
-        return self.books
+        index = options.page - 1
+        return self.pages[index] if index < len(self.pages) else []
 
     def search_paginated(self, options):
-        return SearchResult(books=self.search(options), page=options.page, has_more=True)
+        books = self.search(options)
+        return SearchResult(books=books, page=options.page, has_more=options.page < len(self.pages))
 
     def get_book(self, book_id):
         return None
@@ -37,15 +41,7 @@ class _FakeProvider(MetadataProvider):
         return None
 
 
-_DISPLAY_NAMES = {
-    "hardcover": "Hardcover",
-    "openlibrary": "Open Library",
-    "googlebooks": "Google Books",
-    "dnb": "DNB",
-}
-
-
-def _book(provider, provider_id, title, authors=("Suzanne Vermeer",), **extra):
+def _book(provider, provider_id, title, authors=("Jane Austen",), **extra):
     return BookMetadata(
         provider=provider,
         provider_id=provider_id,
@@ -75,28 +71,30 @@ def providers(monkeypatch):
     return install
 
 
-def _search():
-    return MergedProvider().search_paginated(MetadataSearchOptions(query="vermeer"))
+def _search(query="", page=1):
+    return MergedProvider().search_paginated(MetadataSearchOptions(query=query, page=page))
 
 
-def test_same_book_from_two_providers_is_one_result_with_both_sources(providers):
+def _ids(result):
+    return [book.provider_id for book in result.books]
+
+
+def test_same_book_written_differently_is_one_result_with_both_sources(providers):
     providers(
         _FakeProvider(
-            "hardcover",
-            "Hardcover",
-            [_book("hardcover", "hc-1", "Après-ski", series_name="Vermeer thrillers")],
+            "alpha",
+            [_book("alpha", "a-1", "Persuasion", subtitle="A Novel", series_name="Collected")],
         ),
         _FakeProvider(
-            "googlebooks",
-            "Google Books",
+            "beta",
             [
                 _book(
-                    "googlebooks",
-                    "gb-1",
-                    "Apres-ski: thriller",
-                    authors=("Vermeer, Suzanne",),
-                    language="nl",
-                    isbn_13="9789400507722",
+                    "beta",
+                    "b-1",
+                    "Persuasion: a novel",
+                    authors=("Austen, J.",),
+                    language="en",
+                    isbn_13="9780141439686",
                 )
             ],
         ),
@@ -104,92 +102,101 @@ def test_same_book_from_two_providers_is_one_result_with_both_sources(providers)
 
     [book] = _search().books
 
-    assert (book.provider, book.provider_id) == ("hardcover", "hc-1")
-    assert book.provider_display_name == "Hardcover, Google Books"
-    assert book.series_name == "Vermeer thrillers"
-    assert book.language == "nl"
-    assert book.isbn_13 == "9789400507722"
+    assert (book.provider, book.provider_id) == ("alpha", "a-1")
+    assert book.provider_display_name == "Alpha, Beta"
+    assert book.series_name == "Collected"
+    assert (book.language, book.isbn_13) == ("en", "9780141439686")
 
 
-def test_shared_isbn_merges_differently_written_titles(providers):
+def test_shared_isbn_merges_differently_titled_results(providers):
     providers(
-        _FakeProvider(
-            "openlibrary",
-            "Open Library",
-            [_book("openlibrary", "ol-1", "Dune", isbn_10="0441013597")],
-        ),
-        _FakeProvider(
-            "googlebooks",
-            "Google Books",
-            [_book("googlebooks", "gb-1", "Dune (Deluxe Edition)", isbn_13="9780441013593")],
-        ),
+        _FakeProvider("alpha", [_book("alpha", "a-1", "Emma", isbn_10="0141439580")]),
+        _FakeProvider("beta", [_book("beta", "b-1", "Emma (Annotated)", isbn_13="9780141439587")]),
     )
 
     assert len(_search().books) == 1
 
 
-def test_editions_in_different_languages_stay_apart(providers):
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        # Two books of one series under a shared main title
+        (
+            ("Chronicles: The First Book", "Ann Writer"),
+            ("Chronicles: The Second Book", "Ann Writer"),
+        ),
+        # Same title, same surname, different author
+        (("Collected Stories", "Ann Writer"), ("Collected Stories", "Bob Writer")),
+    ],
+)
+def test_lookalikes_that_are_different_books_stay_apart(providers, left, right):
     providers(
-        _FakeProvider(
-            "hardcover", "Hardcover", [_book("hardcover", "hc-1", "Bon Bini Beach", language="en")]
-        ),
-        _FakeProvider(
-            "googlebooks",
-            "Google Books",
-            [_book("googlebooks", "gb-1", "Bon Bini Beach", language="nl")],
-        ),
+        _FakeProvider("alpha", [_book("alpha", "a-1", left[0], authors=(left[1],))]),
+        _FakeProvider("beta", [_book("beta", "b-1", right[0], authors=(right[1],))]),
     )
 
-    assert [book.language for book in _search().books] == ["en", "nl"]
+    assert len(_search().books) == 2
+
+
+def test_editions_in_different_languages_stay_apart(providers):
+    providers(
+        _FakeProvider("alpha", [_book("alpha", "a-1", "Emma", language="en")]),
+        _FakeProvider("beta", [_book("beta", "b-1", "Emma", language="fr")]),
+    )
+
+    assert [book.language for book in _search().books] == ["en", "fr"]
 
 
 def test_a_providers_own_results_are_never_folded_together(providers):
+    providers(_FakeProvider("beta", [_book("beta", "b-1", "Emma"), _book("beta", "b-2", "Emma")]))
+
+    assert _ids(_search()) == ["b-1", "b-2"]
+
+
+def test_query_matches_rank_first_then_agreement_then_each_providers_order(providers):
     providers(
         _FakeProvider(
-            "googlebooks",
-            "Google Books",
+            "alpha",
             [
-                _book("googlebooks", "gb-1", "Zomerhitte"),
-                _book("googlebooks", "gb-2", "Zomerhitte"),
+                _book("alpha", "a-loose", "A Study of Regency Novels", authors=("Critic",)),
+                _book("alpha", "a-1", "Emma"),
+                _book("alpha", "a-shared", "Persuasion"),
+            ],
+        ),
+        _FakeProvider(
+            "beta",
+            [
+                _book("beta", "b-1", "Mansfield Park"),
+                _book("beta", "b-2", "Sanditon"),
+                _book("beta", "b-shared", "Persuasion"),
             ],
         ),
     )
 
-    assert [book.provider_id for book in _search().books] == ["gb-1", "gb-2"]
+    assert _ids(_search("austen")) == ["a-shared", "b-1", "a-1", "b-2", "a-loose"]
 
 
-def test_books_several_providers_found_rank_first_then_results_interleave(providers):
+def test_a_later_page_drops_books_an_earlier_page_showed(providers):
     providers(
         _FakeProvider(
-            "hardcover",
-            "Hardcover",
-            [
-                _book("hardcover", "hc-a", "Ijskoud"),
-                _book("hardcover", "hc-shared", "Zwarte piste"),
-            ],
+            "alpha", [_book("alpha", "a-1", "Emma")], [_book("alpha", "a-2", "Sanditon")]
         ),
         _FakeProvider(
-            "googlebooks",
-            "Google Books",
-            [
-                _book("googlebooks", "gb-b", "Rooksporen"),
-                _book("googlebooks", "gb-c", "Cruise"),
-                _book("googlebooks", "gb-shared", "Zwarte Piste"),
-            ],
+            "beta", [_book("beta", "b-1", "Mansfield Park")], [_book("beta", "b-2", "Emma")]
         ),
     )
 
-    assert [book.provider_id for book in _search().books] == ["hc-shared", "hc-a", "gb-b", "gb-c"]
+    assert _ids(_search(page=2)) == ["a-2"]
 
 
 def test_failing_and_unavailable_providers_leave_the_others_answering(providers):
     providers(
-        _FakeProvider("hardcover", "Hardcover", fails=True),
-        _FakeProvider("dnb", "DNB", [_book("dnb", "dnb-1", "Elfstedentocht")], available=False),
-        _FakeProvider("googlebooks", "Google Books", [_book("googlebooks", "gb-1", "Bergkristal")]),
+        _FakeProvider("alpha", fails=True),
+        _FakeProvider("gamma", [_book("gamma", "g-1", "Emma")], available=False),
+        _FakeProvider("beta", [_book("beta", "b-1", "Lady Susan")], [_book("beta", "b-2", "Emma")]),
     )
 
     result = _search()
 
-    assert [book.provider_id for book in result.books] == ["gb-1"]
+    assert _ids(result) == ["b-1"]
     assert result.has_more is True

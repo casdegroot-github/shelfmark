@@ -1,8 +1,8 @@
 """Merged search: one search across every enabled metadata provider.
 
 Opt-in through its own settings page. The enabled providers are searched at the same
-time, results that name the same book are folded into one, and the list is ranked by how
-high each provider placed each book. Every result keeps the provider and id of one real
+time, results that name the same book are folded into one, and the list is ranked by
+whether a book contains every word searched for, then by how high each provider placed it. Every result keeps the provider and id of one real
 provider, so details, covers and requests work as they do for that provider.
 """
 
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 from shelfmark.core.languages import normalize_language
@@ -20,7 +21,7 @@ from shelfmark.core.settings_registry import (
     SettingsField,
     register_settings,
 )
-from shelfmark.core.text_match import author_surname, isbn_variants, significant_tokens
+from shelfmark.core.text_match import author_surname, isbn_variants, significant_tokens, tokens
 from shelfmark.metadata_providers import (
     BookMetadata,
     MetadataProvider,
@@ -64,6 +65,7 @@ class MergedProvider(MetadataProvider):
     display_name = "All enabled providers (merged)"
     requires_auth = False
 
+    @cached_property
     def _providers(self) -> list[MetadataProvider]:
         """The enabled, available providers, in the order they are registered."""
         providers = []
@@ -76,7 +78,7 @@ class MergedProvider(MetadataProvider):
         return providers
 
     def is_available(self) -> bool:
-        return bool(self._providers())
+        return bool(self._providers)
 
     def search(self, options: MetadataSearchOptions) -> list[BookMetadata]:
         return self.search_paginated(options).books
@@ -85,19 +87,26 @@ class MergedProvider(MetadataProvider):
         """Search page N of every provider and merge them.
 
         The merged page is not cut back to ``options.limit``: page N+1 asks each provider
-        for its own next page, so a result dropped here would never be shown.
+        for its own next page, so a result dropped here would never be shown. A book an
+        earlier page already showed is dropped instead; the earlier pages are fetched
+        again for that, which the providers' search caches answer.
         """
-        providers = self._providers()
+        providers = self._providers
         if not providers:
             return SearchResult(books=[], page=options.page)
 
+        requests = [
+            (p, replace(options, page=n)) for n in range(1, options.page + 1) for p in providers
+        ]
         with ThreadPoolExecutor(
-            max_workers=len(providers), thread_name_prefix="MergedSearch"
+            max_workers=len(requests), thread_name_prefix="MergedSearch"
         ) as executor:
-            pages = list(executor.map(lambda p: _search_one(p, options), providers))
+            results = list(executor.map(lambda r: _search_one(*r), requests))
 
+        pages = results[-len(providers) :]
+        earlier = [book for result in results[: -len(providers)] for book in result.books]
         return SearchResult(
-            books=_merge_results([page.books for page in pages]),
+            books=_merge_results([page.books for page in pages], options.query, earlier),
             page=options.page,
             total_found=max(page.total_found for page in pages),
             has_more=any(page.has_more for page in pages),
@@ -108,8 +117,12 @@ class MergedProvider(MetadataProvider):
         return None
 
     def search_by_isbn(self, isbn: str) -> BookMetadata | None:
-        for provider in self._providers():
-            book = provider.search_by_isbn(isbn)
+        for provider in self._providers:
+            try:
+                book = provider.search_by_isbn(isbn)
+            except Exception:  # one failing provider must not stop the others answering
+                logger.warning("Merged ISBN lookup: %s failed", provider.name, exc_info=True)
+                continue
             if book:
                 return book
         return None
@@ -123,11 +136,16 @@ def _search_one(provider: MetadataProvider, options: MetadataSearchOptions) -> S
         return SearchResult(books=[], page=options.page)
 
 
-def _merge_results(results_by_provider: list[list[BookMetadata]]) -> list[BookMetadata]:
+def _merge_results(
+    results_by_provider: list[list[BookMetadata]],
+    query: str = "",
+    already_shown: list[BookMetadata] | None = None,
+) -> list[BookMetadata]:
     """Fold results that name the same book together and rank them.
 
     ``results_by_provider`` holds each provider's results in its own order, providers in
     priority order. A merged result is based on its highest-priority provider's book.
+    Books that contain every word of ``query`` rank first; within that, by fused rank.
     """
     groups: list[list[tuple[int, BookMetadata]]] = []
     scores: list[float] = []
@@ -144,9 +162,18 @@ def _merge_results(results_by_provider: list[list[BookMetadata]]) -> list[BookMe
         groups[group_index].append((priority, book))
         scores[group_index] += 1 / (_RRF_K + rank)
 
-    # sorted() is stable, so equal scores keep round-robin order: rank, then priority.
-    order = sorted(range(len(groups)), key=lambda i: -scores[i])
-    return [_merge_group(groups[i]) for i in order]
+    shown = already_shown or []
+    kept = [
+        (_merge_group(group), score)
+        for group, score in zip(groups, scores, strict=True)
+        if not any(_shown_before(book, shown) for _, book in group)
+    ]
+    query_tokens = set(significant_tokens(query))
+    # sorted() is stable, so equal keys keep round-robin order: rank, then priority.
+    ranked = sorted(
+        kept, key=lambda entry: (not _matches_query(entry[0], query, query_tokens), -entry[1])
+    )
+    return [book for book, _ in ranked]
 
 
 def _round_robin(
@@ -158,6 +185,29 @@ def _round_robin(
         for priority, results in enumerate(results_by_provider):
             if rank <= len(results):
                 yield priority, rank, results[rank - 1]
+
+
+def _matches_query(book: BookMetadata, query: str, query_tokens: set[str]) -> bool:
+    """Whether every word of the query is in the book's title, authors or series, or the
+    query is one of its ISBNs.
+
+    A provider-independent check: each provider ranks by its own notion of relevance,
+    and some fill a page with loosely related works.
+    """
+    if not query_tokens:
+        return False
+    if isbn_variants(query) & _isbns(book):
+        return True
+    text = " ".join([book.title, book.subtitle or "", *book.authors, book.series_name or ""])
+    return query_tokens <= set(significant_tokens(text))
+
+
+def _shown_before(book: BookMetadata, shown: list[BookMetadata]) -> bool:
+    return any(
+        (book.provider, book.provider_id) == (earlier.provider, earlier.provider_id)
+        or _belongs_to(book, [(0, earlier)])
+        for earlier in shown
+    )
 
 
 def _belongs_to(book: BookMetadata, group: list[tuple[int, BookMetadata]]) -> bool:
@@ -180,21 +230,55 @@ def _belongs_to(book: BookMetadata, group: list[tuple[int, BookMetadata]]) -> bo
 def _same_work(left: BookMetadata, right: BookMetadata) -> bool:
     if _isbns(left) & _isbns(right):
         return True
-    title = _title_key(left)
-    return bool(title) and title == _title_key(right) and bool(_surnames(left) & _surnames(right))
+    return _same_title(left, right) and _same_author(left, right)
 
 
 def _isbns(book: BookMetadata) -> frozenset[str]:
     return isbn_variants(book.isbn_10) | isbn_variants(book.isbn_13)
 
 
-def _title_key(book: BookMetadata) -> tuple[str, ...]:
-    # Providers disagree on whether the subtitle belongs in the title; compare without it.
-    return tuple(significant_tokens(book.title.split(":", 1)[0]))
+def _title_tokens(book: BookMetadata) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The main title's words, and the words of the title with its subtitle.
+
+    Providers put a subtitle either after a colon in the title or in its own field.
+    """
+    main, _, after_colon = book.title.partition(":")
+    subtitle = after_colon or book.subtitle or ""
+    return tuple(significant_tokens(main)), tuple(significant_tokens(f"{main} {subtitle}"))
 
 
-def _surnames(book: BookMetadata) -> set[str]:
-    return {surname for author in book.authors if (surname := author_surname(author))}
+def _same_title(left: BookMetadata, right: BookMetadata) -> bool:
+    left_main, left_full = _title_tokens(left)
+    right_main, right_full = _title_tokens(right)
+    if not left_main:
+        return False
+    if left_full == right_full:
+        return True
+    # One provider left the subtitle out. Two different subtitles under the same main
+    # title are usually two books of one series, so those stay apart.
+    one_without_subtitle = left_full == left_main or right_full == right_main
+    return left_main == right_main and one_without_subtitle
+
+
+def _author_keys(book: BookMetadata) -> set[tuple[str, str]]:
+    """(surname, first initial) per author; the initial is "" when only a surname is given."""
+    keys = set()
+    for author in book.authors:
+        surname = author_surname(author)
+        if not surname:
+            continue
+        given = author.split(",", 1)[1] if "," in author else author
+        given_tokens = [token for token in tokens(given) if token != surname]
+        keys.add((surname, given_tokens[0][0] if given_tokens else ""))
+    return keys
+
+
+def _same_author(left: BookMetadata, right: BookMetadata) -> bool:
+    return any(
+        surname == other_surname and (not initial or not other_initial or initial == other_initial)
+        for surname, initial in _author_keys(left)
+        for other_surname, other_initial in _author_keys(right)
+    )
 
 
 def _merge_group(group: list[tuple[int, BookMetadata]]) -> BookMetadata:
@@ -246,7 +330,8 @@ def merged_settings() -> list[SettingsField]:
             label="Enable merged search",
             description=(
                 'Adds "All enabled providers (merged)" to the metadata provider choices. '
-                "Searches take as long as the slowest provider."
+                "Searches take as long as the slowest provider, and provider-specific "
+                "search fields (such as Hardcover's series and lists) are not offered."
             ),
             default=False,
         ),

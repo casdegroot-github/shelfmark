@@ -689,13 +689,15 @@ def sync_metadata_provider_selection() -> None:
 
     current_provider = app_config.get("METADATA_PROVIDER", "")
     enabled = get_enabled_providers()
+    # Merged search only combines the other providers, so on its own it answers nothing.
+    standalone = [name for name in enabled if name != "merged"]
 
     # If current provider is valid and enabled, nothing to do
-    if current_provider and current_provider in enabled:
+    if current_provider and current_provider in enabled and standalone:
         return
 
     # Auto-select first enabled provider (or clear if none)
-    new_provider = enabled[0] if enabled else ""
+    new_provider = standalone[0] if standalone else ""
 
     if new_provider != current_provider:
         # Update the general settings config
