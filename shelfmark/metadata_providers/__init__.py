@@ -724,3 +724,7 @@ with suppress(ImportError):
 
 with suppress(ImportError):
     from shelfmark.metadata_providers import dnb as dnb
+
+# Last, so it follows the providers it merges in the provider choices
+with suppress(ImportError):
+    from shelfmark.metadata_providers import merged as merged
